@@ -191,6 +191,8 @@ $project-preflight
 
 `PreflightSession.apply(StageOutcome)` is the primary lifecycle Interface: callers provide evidence and domain artifact updates, never a target Stage or Gate. The Module returns validated state and the next directive together. `_contract.py` remains canonical for finite lifecycle facts, and normative documentation blocks are exact projections checked in CI. Optional remote evidence checks share a Safe Remote Fetch Module that pins public addresses, revalidates redirects, bounds responses, and strips credentials across origins. Reachability never proves semantic Gate sufficiency.
 
+In a source checkout, use `state.revision` from the last JSON result with `apply --if-revision <revision>`. Reload on conflict. Recording an idea in an empty session starts Discovery. Changes to approved evidence require explicit invalidation. The [session contract](skills/project-preflight/references/session-contract.md) covers missing files and interrupted writes.
+
 The four internal Skills are namespaced to avoid collisions with separately installed Skills. See [ADR 0003](docs/decisions/0003-single-entry-automatic-orchestration-plugin.md), [third-party notices](THIRD_PARTY_NOTICES.md), and the [upstream review policy](docs/upstream-adapter-policy.md).
 
 ## Verification evidence

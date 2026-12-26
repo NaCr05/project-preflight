@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
@@ -26,6 +26,7 @@ from ._lifecycle import (
     StateStore,
     ValidationReport,
 )
+from ._messages import normalize_locale
 from ._orchestration import OrchestrationDirective, directive_for_state
 
 
@@ -140,6 +141,7 @@ class SessionResult:
         return {
             "state": {
                 "valid": self.state.valid,
+                "revision": self.state.revision,
                 "errors": list(self.state.errors),
                 "warnings": list(self.state.warnings),
                 "data": self.state.data,
@@ -170,6 +172,7 @@ class PreflightSession:
         *,
         locale: str | None = None,
     ) -> SessionResult:
+        locale = normalize_locale(locale)
         report = self._store.initialize(project, original_idea)
         return self._result(report, locale)
 
@@ -184,99 +187,74 @@ class PreflightSession:
             raise StateOperationError("existing state is invalid", report.errors)
         return self._result(report, locale)
 
-    def apply(self, outcome: StageOutcome, *, locale: str | None = None) -> SessionResult:
-        current = self.current(locale=locale).state
+    def apply(
+        self,
+        outcome: StageOutcome,
+        *,
+        locale: str | None = None,
+        expected_revision: str | None = None,
+    ) -> SessionResult:
+        locale = normalize_locale(locale)
+        replacing = frozenset(outcome.invalidated_artifacts).intersection(outcome.artifacts)
+        current = self._store._snapshot(replacing)
+        if expected_revision is not None and current.revision != expected_revision:
+            raise StateOperationError("state changed since the last directive, reload before retrying")
         stage = str(current.data["current_stage"])
         change = self._change(outcome)
 
         if outcome.verdict == "recorded":
+            if stage == "IDEA" and (outcome.original_idea or outcome.artifacts.get("idea")):
+                if "idea" not in change.artifacts:
+                    change = replace(change, artifacts={**change.artifacts, "idea": "inline:#original-idea"})
+                report = self._store._advance(current, FORWARD_TARGETS[stage], outcome.reason, change)
+                return self._result(report, locale)
             active_dependency = DIRECT_DEPENDENCIES.get(stage)
             if active_dependency and outcome.dependencies.get(active_dependency) == "missing":
-                change = StateChange(
-                    artifacts=change.artifacts,
-                    dependencies=change.dependencies,
-                    original_idea=change.original_idea,
+                change = replace(
+                    change,
                     blockers=change.blockers or outcome.reason,
                     next_action=change.next_action
                     or f"Restore the bundled `{active_dependency}` Adapter, then resume Project Preflight.",
                 )
-            report = self._store.record(change)
-        elif outcome.verdict == "gate_passed":
+            report = self._store._record(current, change)
+        elif outcome.verdict in {"gate_passed", "gate_blocked"}:
             target = FORWARD_TARGETS.get(stage)
-            if target is None or stage == "IDEA":
-                raise StateOperationError(f"Stage {stage} has no Gate that can advance")
-            gate = transition_gate(stage, target)
-            if gate is None:
+            gate = transition_gate(stage, target) if target else None
+            if not target or not gate:
                 raise StateOperationError(f"Stage {stage} does not own a readiness Gate")
-            report = self._store.advance(
-                target,
-                outcome.reason,
-                self._with_gate_evidence(
+            change = replace(change, gate_evidence={gate: outcome.evidence or outcome.reason})
+            if outcome.verdict == "gate_passed":
+                change = replace(change, blockers=change.blockers or "None recorded.")
+                report = self._store._advance(current, target, outcome.reason, change)
+            else:
+                change = replace(
                     change,
-                    gate,
-                    outcome.evidence,
-                    default_blockers="None recorded.",
-                ),
-            )
-        elif outcome.verdict == "gate_blocked":
-            target = FORWARD_TARGETS.get(stage)
-            if target is None or stage == "IDEA":
-                raise StateOperationError(f"Stage {stage} has no Gate that can be blocked")
-            gate = transition_gate(stage, target)
-            if gate is None:
-                raise StateOperationError(f"Stage {stage} does not own a readiness Gate")
-            report = self._store.record(
-                StateChange(
-                    artifacts=change.artifacts,
-                    dependencies=change.dependencies,
                     gate_statuses={gate: "blocked"},
-                    gate_evidence={gate: outcome.evidence or outcome.reason},
-                    original_idea=change.original_idea,
                     blockers=change.blockers or outcome.reason,
                     next_action=change.next_action
                     or f"Resolve the recorded {stage.title()} blocker, then resume Project Preflight.",
                 )
-            )
+                report = self._store._record(current, change)
         else:
             target = self._invalidation_target(outcome.invalidated_artifacts)
             current_rank = STAGES_BY_NAME[stage].passed_gates
             target_rank = STAGES_BY_NAME[target].passed_gates
-            if target_rank > current_rank:
+            if stage == "IDEA" or target_rank > current_rank:
                 raise StateOperationError(
                     f"artifact evidence for {target} is not authoritative at current Stage {stage}"
                 )
+            affected = invalidated_gates(target)
+            change = replace(
+                change,
+                blockers=change.blockers or outcome.reason,
+                next_action=change.next_action or next_action_text(target),
+                gate_evidence={gate: outcome.evidence or outcome.reason for gate in affected},
+            )
             if target == stage:
-                target_forward = FORWARD_TARGETS.get(stage)
-                gate = transition_gate(stage, target_forward) if target_forward else None
-                if gate is None:
-                    raise StateOperationError(f"Stage {stage} has no Gate to invalidate")
-                report = self._store.record(
-                    StateChange(
-                        artifacts=change.artifacts,
-                        dependencies=change.dependencies,
-                        gate_statuses={gate: "invalidated"},
-                        gate_evidence={gate: outcome.evidence or outcome.reason},
-                        original_idea=change.original_idea,
-                        blockers=change.blockers or outcome.reason,
-                        next_action=change.next_action or next_action_text(stage),
-                    )
-                )
+                change = replace(change, gate_statuses={gate: "invalidated" for gate in affected})
+                report = self._store._record(current, change)
             else:
-                report = self._store.regress(
-                    target,
-                    outcome.reason,
-                    StateChange(
-                        artifacts=change.artifacts,
-                        dependencies=change.dependencies,
-                        original_idea=change.original_idea,
-                        blockers=change.blockers or outcome.reason,
-                        next_action=change.next_action,
-                        gate_evidence={
-                            gate: outcome.evidence or outcome.reason
-                            for gate in invalidated_gates(target)
-                        },
-                    ),
-                )
+                report = self._store._regress(current, target, outcome.reason, change)
         return self._result(report, locale)
 
     def recover(
@@ -285,6 +263,7 @@ class PreflightSession:
         *,
         locale: str | None = None,
     ) -> SessionResult:
+        locale = normalize_locale(locale)
         return self._result(self._store.recover(valid_source), locale)
 
     @staticmethod
@@ -295,22 +274,6 @@ class PreflightSession:
             original_idea=outcome.original_idea,
             blockers=outcome.blockers,
             next_action=outcome.next_action,
-        )
-
-    @staticmethod
-    def _with_gate_evidence(
-        change: StateChange,
-        gate: str,
-        evidence: str | None,
-        default_blockers: str | None = None,
-    ) -> StateChange:
-        return StateChange(
-            artifacts=change.artifacts,
-            dependencies=change.dependencies,
-            gate_evidence={gate: evidence or "Evidence recorded by the active Stage Adapter."},
-            original_idea=change.original_idea,
-            blockers=change.blockers if change.blockers is not None else default_blockers,
-            next_action=change.next_action,
         )
 
     @staticmethod

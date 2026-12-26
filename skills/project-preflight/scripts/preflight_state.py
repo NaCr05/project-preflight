@@ -33,6 +33,8 @@ def _pairs(values: list[str] | None, null_allowed: bool = False) -> dict[str, An
         key, value = item.split("=", 1)
         if not key or not value:
             raise ValueError(f"expected non-empty KEY=VALUE, got: {item}")
+        if key in result:
+            raise ValueError(f"duplicate update for {key}")
         result[key] = None if null_allowed and value == "null" else value
     return result
 
@@ -61,6 +63,7 @@ def _add_change_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _add_outcome_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--verdict", required=True, choices=OUTCOME_VERDICTS)
+    parser.add_argument("--if-revision", help="Reject outcomes based on a previous state revision")
     parser.add_argument("--reason", required=True)
     parser.add_argument("--evidence", help="Evidence for a Gate verdict or invalidation")
     parser.add_argument("--artifact", action="append", help="Artifact update KEY=VALUE; use null to clear")
@@ -103,9 +106,16 @@ def _print_report(report) -> None:
     print(f"VALID: {report.data['current_stage']}")
 
 
+def _print_json(payload: dict[str, Any]) -> None:
+    # Windows pipes can use a legacy code page. Escape Unicode there so JSON
+    # remains valid UTF-8 without changing the encoding of the host stream.
+    escape = getattr(sys.stdout, "encoding", None) != "utf-8"
+    print(json.dumps(payload, ensure_ascii=escape, indent=2))
+
+
 def _print_session(result, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        _print_json(result.to_dict())
         return
     _print_report(result.state)
     print(result.directive.announcement)
@@ -197,7 +207,10 @@ def main(argv: list[str] | None = None) -> int:
                 _print_report(initialized.state)
             return 0
         if args.command == "apply":
-            _print_session(session.apply(_outcome(args), locale=args.locale), args.json)
+            applied = session.apply(
+                _outcome(args), locale=args.locale, expected_revision=args.if_revision
+            )
+            _print_session(applied, args.json)
             return 0
         if args.command == "record":
             _print_report(store.record(_change(args)))
@@ -211,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "directive":
             directive = store.directive(locale=args.locale)
             if args.json:
-                print(json.dumps(directive.to_dict(), ensure_ascii=False, indent=2))
+                _print_json(directive.to_dict())
             else:
                 print(directive.announcement)
                 print(directive.instruction)

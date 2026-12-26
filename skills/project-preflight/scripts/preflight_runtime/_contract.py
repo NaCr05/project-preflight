@@ -14,7 +14,7 @@ DEPENDENCY_STATUSES = {"available", "missing", "not_checked"}
 OUTCOME_BEHAVIORS = {
     "recorded": (
         "Durable observations changed but no Gate was judged",
-        "Preserve the Stage, persist updates, derive the directive",
+        "Persist updates and derive the directive. Capturing an idea at IDEA starts DISCOVERY",
     ),
     "gate_passed": (
         "The current Stage's Gate has sufficient evidence",

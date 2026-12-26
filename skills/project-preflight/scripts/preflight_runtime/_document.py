@@ -22,6 +22,8 @@ def _parse_scalar(raw: str, line_number: int) -> Any:
     if value == "false":
         return False
     if re.fullmatch(r"-?\d+", value):
+        if len(value) > 64:
+            raise ParseError(f"line {line_number}: integer is too large")
         return int(value)
     if value.startswith(("\"", "'")):
         if not value.startswith("\""):
@@ -34,6 +36,10 @@ def _parse_scalar(raw: str, line_number: int) -> Any:
             raise ParseError(f"line {line_number}: invalid quoted value: {exc.msg}") from exc
         if not isinstance(parsed, str):
             raise ParseError(f"line {line_number}: quoted values must be strings")
+        try:
+            parsed.encode("utf-8")
+        except UnicodeError as exc:
+            raise ParseError(f"line {line_number}: invalid Unicode in quoted value") from exc
         return parsed
     if not value:
         raise ParseError(f"line {line_number}: missing scalar value")
@@ -51,7 +57,7 @@ def parse_restricted_yaml(lines: list[str]) -> dict[str, Any]:
         if "\t" in line:
             raise ParseError(f"line {index}: tabs are not allowed")
         if line.startswith("  "):
-            if line.startswith("    ") or current_map is None:
+            if line.startswith("   ") or current_map is None:
                 raise ParseError(f"line {index}: only one two-space mapping level is allowed")
             entry = line[2:]
             if ":" not in entry:
@@ -98,7 +104,10 @@ def _render_scalar(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return (json.dumps(value, ensure_ascii=False)
+                .replace("\u0085", "\\u0085")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029"))
     raise TypeError(f"unsupported restricted YAML value: {type(value).__name__}")
 
 
@@ -142,6 +151,8 @@ def replace_section(body: str, heading: str, content: str) -> str:
     pattern = re.compile(
         rf"(?ms)^{re.escape(heading)}[ \t]*\n.*?(?=^#{{1,{level}}} |\Z)"
     )
+    if re.search(rf"(?m)^#{{1,{level}}}[ \t]", content.strip()):
+        raise ParseError(f"content would introduce a sibling or parent heading in {heading}")
     replacement = f"{heading}\n\n{content.strip()}\n\n"
     if not pattern.search(body):
         raise ParseError(f"missing Markdown heading: {heading}")
