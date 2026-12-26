@@ -192,7 +192,10 @@ class SafeRemoteFetcher:
                         f"remote request exceeded {request.max_redirects} redirects"
                     )
                 previous_origin = origin
-                current_url = urllib.parse.urljoin(current_url, location)
+                try:
+                    current_url = urllib.parse.urljoin(current_url, location)
+                except ValueError as exc:
+                    raise RemoteFetchError("remote redirect has an invalid URL") from exc
                 continue
             if not 200 <= response.status < 300:
                 raise RemoteFetchError(f"remote URL returned unexpected HTTP {response.status}")
@@ -208,21 +211,35 @@ class SafeRemoteFetcher:
     def _validated_target(
         self, url: str
     ) -> tuple[urllib.parse.ParseResult, tuple[str, str, int], str, str]:
-        parsed = urllib.parse.urlparse(url)
+        parsed = self.parse_url(url)
+        host = parsed.hostname or ""
+        if host.casefold() == "localhost" or host.casefold().endswith(".local"):
+            raise RemoteFetchError("remote checking refuses localhost and local-network hostnames")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = self._public_addresses(host, port)
+        path = parsed.path or "/"
+        if parsed.params:
+            path += ";" + parsed.params
+        target = urllib.parse.urlunsplit(("", "", path, parsed.query, ""))
+        return parsed, (parsed.scheme, host.casefold(), port), addresses[0], target
+
+    @staticmethod
+    def parse_url(url: str) -> urllib.parse.ParseResult:
+        """Check pointer syntax without DNS or network access."""
+        if any(c.isspace() or ord(c) < 32 for c in url):
+            raise RemoteFetchError("remote URL contains whitespace or control characters")
+        try:
+            parsed = urllib.parse.urlparse(url)
+            port = parsed.port
+        except ValueError as exc:
+            raise RemoteFetchError("remote URL has an invalid hostname or port") from exc
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise RemoteFetchError("remote URL must use HTTP(S) and include a hostname")
         if parsed.username is not None or parsed.password is not None:
             raise RemoteFetchError("remote URL must not contain user credentials")
-        host = parsed.hostname
-        if host.casefold() == "localhost" or host.casefold().endswith(".local"):
-            raise RemoteFetchError("remote checking refuses localhost and local-network hostnames")
-        try:
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        except ValueError as exc:
-            raise RemoteFetchError("remote URL has an invalid port") from exc
-        addresses = self._public_addresses(host, port)
-        target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-        return parsed, (parsed.scheme, host.casefold(), port), addresses[0], target
+        if port == 0 or parsed.netloc.endswith(":"):
+            raise RemoteFetchError("remote URL has an invalid port")
+        return parsed
 
     def _public_addresses(self, host: str, port: int) -> tuple[str, ...]:
         try:

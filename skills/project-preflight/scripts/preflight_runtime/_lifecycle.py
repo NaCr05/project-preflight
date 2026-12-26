@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import copy
+import hashlib
 import os
 import re
-import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -16,8 +15,10 @@ from ._contract import (
     ALLOWED_STAGES,
     ALLOWED_TRANSITIONS,
     ARTIFACT_KEYS,
+    ARTIFACT_STAGES,
     DEPENDENCY_KEYS,
     DEPENDENCY_STATUSES,
+    DIRECT_DEPENDENCIES,
     FORWARD_TRANSITIONS,
     GATE_KEYS,
     GATE_STATUSES,
@@ -29,7 +30,7 @@ from ._contract import (
     next_action_text,
     transition_gate,
 )
-from ._document import ParseError, render_state, replace_section, section, split_state
+from ._document import ParseError, render_state, replace_section as _replace, section, split_state
 from ._evidence import ArtifactEvidenceChecker
 from ._orchestration import OrchestrationDirective, directive_for_state
 
@@ -39,10 +40,24 @@ class ValidationReport:
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
     data: dict[str, Any]
+    revision: str | None = None
 
     @property
     def valid(self) -> bool:
         return not self.errors
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """A single parse used for both outcome interpretation and the write precondition."""
+
+    data: dict[str, Any]
+    body: str
+    revision: str
+
+
+def _revision(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -64,6 +79,13 @@ class StateOperationError(RuntimeError):
         self.errors = errors
 
 
+def replace_section(body: str, heading: str, content: str) -> str:
+    try:
+        return _replace(body, heading, content)
+    except ParseError as exc:
+        raise StateOperationError(str(exc)) from exc
+
+
 def _valid_timestamp(value: Any) -> bool:
     if value is None:
         return True
@@ -83,6 +105,7 @@ def _validate_data(
     repo_root: Path,
     check_remote: bool,
     evidence_checker: ArtifactEvidenceChecker | None = None,
+    replacing: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -95,7 +118,7 @@ def _validate_data(
     if missing:
         return errors, warnings
 
-    if data["schema_version"] != SCHEMA_VERSION:
+    if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
         errors.append(f"schema_version must be integer {SCHEMA_VERSION}")
     if not isinstance(data["project"], str) or not data["project"].strip():
         errors.append("project must be a non-empty string")
@@ -152,9 +175,17 @@ def _validate_data(
             if value not in DEPENDENCY_STATUSES:
                 errors.append(f"dependency {key} has invalid status: {value!r}")
 
+    last_position = -1
     for heading in REQUIRED_HEADINGS:
-        if not re.search(rf"(?m)^{re.escape(heading)}[ \t]*$", body):
+        matches = list(re.finditer(rf"(?m)^{re.escape(heading)}[ \t]*$", body))
+        if not matches:
             errors.append(f"missing Markdown heading: {heading}")
+        elif len(matches) > 1:
+            errors.append(f"duplicate Markdown heading: {heading}")
+        elif matches[0].start() < last_position:
+            errors.append(f"out-of-order Markdown heading: {heading}")
+        else:
+            last_position = matches[0].start()
 
     if stage in ALLOWED_STAGES and isinstance(gates, dict) and set(gates) == set(GATE_KEYS):
         passed_count = STAGES_BY_NAME[stage].passed_gates
@@ -186,7 +217,9 @@ def _validate_data(
     if isinstance(artifacts, dict):
         checker = evidence_checker or ArtifactEvidenceChecker()
         for key, pointer in artifacts.items():
-            if not isinstance(pointer, str) or not pointer:
+            # Only the source of an explicit repair may have broken pointers.
+            # Every candidate is checked in full, including all replacements.
+            if key in replacing or not isinstance(pointer, str) or not pointer:
                 continue
             findings = checker.check(key, pointer, body, repo_root, check_remote)
             errors.extend(findings.errors)
@@ -207,7 +240,7 @@ def _inspect_text(
     errors, warnings = _validate_data(
         data, body, repo_root, check_remote, evidence_checker=evidence_checker
     )
-    return ValidationReport(tuple(errors), tuple(warnings), data)
+    return ValidationReport(tuple(errors), tuple(warnings), data, _revision(text.encode("utf-8")))
 
 
 def inspect_path(
@@ -220,7 +253,7 @@ def inspect_path(
     if repo_root is None:
         repo_root = state_path.parent.parent if state_path.parent.name == ".project" else state_path.parent
     try:
-        text = state_path.read_text(encoding="utf-8")
+        text = state_path.read_bytes().decode("utf-8")
     except (OSError, UnicodeError) as exc:
         return ValidationReport((str(exc),), (), {})
     return _inspect_text(
@@ -329,12 +362,14 @@ class StateStore:
             data["transition_reason"] = "Captured the original idea"
             data["artifacts"]["idea"] = "inline:#original-idea"
             body = replace_section(body, "## Next Action", next_action_text("DISCOVERY"))
-        return self._commit(data, body)
+        return self._commit(data, body, expected=None)
 
     def record(self, change: StateChange) -> ValidationReport:
-        data, body = self._load_valid()
-        data, body = self._apply_change(data, body, change)
-        return self._commit(data, body)
+        return self._record(self._snapshot(), change)
+
+    def _record(self, source: _Snapshot, change: StateChange) -> ValidationReport:
+        data, body = self._apply_change(source.data, source.body, change)
+        return self._commit(data, body, expected=source.revision)
 
     def advance(
         self,
@@ -342,18 +377,25 @@ class StateStore:
         reason: str,
         change: StateChange = StateChange(),
     ) -> ValidationReport:
-        data, body = self._load_valid()
+        return self._advance(self._snapshot(), target_stage, reason, change)
+
+    def _advance(
+        self, snapshot: _Snapshot, target_stage: str, reason: str, change: StateChange
+    ) -> ValidationReport:
+        data, body = snapshot.data, snapshot.body
         source = data["current_stage"]
         if (source, target_stage) not in FORWARD_TRANSITIONS:
             raise StateOperationError(f"illegal forward transition: {source} -> {target_stage}")
         data, body = self._apply_change(data, body, change)
         gate = transition_gate(source, target_stage)
         if gate is not None:
+            adapter = DIRECT_DEPENDENCIES[source]
+            if data["dependencies"][adapter] == "missing":
+                raise StateOperationError(f"restore the missing {adapter} adapter before advancing")
             evidence = change.gate_evidence.get(gate)
             if not evidence:
                 raise StateOperationError(f"{gate} evidence is required to advance to {target_stage}")
             data["gates"][gate] = "passed"
-            body = replace_section(body, f"### Gate {GATE_KEYS.index(gate) + 1}", evidence)
         data["previous_stage"] = source
         data["current_stage"] = target_stage
         data["last_transition"] = self._timestamp()
@@ -361,7 +403,7 @@ class StateStore:
         data["ready_for_implementation"] = target_stage == "READY_FOR_IMPLEMENTATION"
         if change.next_action is None:
             body = replace_section(body, "## Next Action", next_action_text(target_stage))
-        return self._commit(data, body)
+        return self._commit(data, body, expected=snapshot.revision)
 
     def regress(
         self,
@@ -369,15 +411,20 @@ class StateStore:
         reason: str,
         change: StateChange = StateChange(),
     ) -> ValidationReport:
-        data, body = self._load_valid()
+        return self._regress(self._snapshot(), target_stage, reason, change)
+
+    def _regress(
+        self, snapshot: _Snapshot, target_stage: str, reason: str, change: StateChange
+    ) -> ValidationReport:
+        data, body = snapshot.data, snapshot.body
         source = data["current_stage"]
         if (source, target_stage) not in ALLOWED_TRANSITIONS or (source, target_stage) in FORWARD_TRANSITIONS:
             raise StateOperationError(f"illegal regression: {source} -> {target_stage}")
-        data, body = self._apply_change(data, body, change)
+        data, body = self._apply_change(data, body, change, regressing_to=target_stage)
         for gate in invalidated_gates(target_stage):
             data["gates"][gate] = "invalidated"
-            evidence = change.gate_evidence.get(gate, reason)
-            body = replace_section(body, f"### Gate {GATE_KEYS.index(gate) + 1}", evidence)
+            if gate not in change.gate_evidence:
+                body = replace_section(body, f"### Gate {GATE_KEYS.index(gate) + 1}", reason)
         data["previous_stage"] = source
         data["current_stage"] = target_stage
         data["last_transition"] = self._timestamp()
@@ -389,11 +436,12 @@ class StateStore:
                 "## Next Action",
                 next_action_text(target_stage),
             )
-        return self._commit(data, body)
+        return self._commit(data, body, expected=snapshot.revision)
 
     def recover(self, valid_source: Path | str) -> ValidationReport:
         """Atomically restore an explicitly supplied valid state document."""
 
+        expected = self._disk_revision()
         source = Path(valid_source).resolve()
         try:
             text = source.read_text(encoding="utf-8")
@@ -403,29 +451,46 @@ class StateStore:
         if not report.valid:
             raise StateOperationError("recovery source is invalid", report.errors)
         data, body = split_state(text)
-        return self._commit(data, body)
+        return self._commit(data, body, expected=expected)
 
     def directive(self, locale: str | None = None) -> OrchestrationDirective:
-        data, _ = self._load_valid()
-        return directive_for_state(data, locale=locale)
+        return directive_for_state(self._snapshot().data, locale=locale)
 
-    def _load_valid(self) -> tuple[dict[str, Any], str]:
+    def _snapshot(self, replacing: frozenset[str] = frozenset()) -> _Snapshot:
         try:
-            text = self.path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
+            raw = self.path.read_bytes()
+            data, body = split_state(raw.decode("utf-8"))
+        except (OSError, UnicodeError, ParseError) as exc:
             raise StateOperationError(f"state cannot be read: {exc}") from exc
-        report = _inspect_text(text, self.repo_root)
-        if not report.valid:
-            raise StateOperationError("existing state is invalid", report.errors)
-        data, body = split_state(text)
-        return copy.deepcopy(data), body
+        errors, _ = _validate_data(data, body, self.repo_root, False, replacing=replacing)
+        if errors:
+            raise StateOperationError("existing state is invalid", tuple(errors))
+        return _Snapshot(data, body, _revision(raw))
+
+    def _disk_revision(self) -> str | None:
+        try:
+            return _revision(self.path.read_bytes())
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise StateOperationError(f"state cannot be read: {exc}") from exc
 
     def _apply_change(
         self,
         data: dict[str, Any],
         body: str,
         change: StateChange,
+        *,
+        regressing_to: str | None = None,
     ) -> tuple[dict[str, Any], str]:
+        stage = regressing_to or data["current_stage"]
+        passed = STAGES_BY_NAME[stage].passed_gates
+        changed = {k for k, value in change.artifacts.items() if data["artifacts"].get(k) != value}
+        if change.original_idea is not None and change.original_idea.strip() != section(body, "## Original Idea"):
+            changed.add("idea")
+        for key in changed & ARTIFACT_STAGES.keys():
+            if STAGES_BY_NAME[ARTIFACT_STAGES[key]].passed_gates < passed:
+                raise StateOperationError(f"invalidate approved {key} evidence before replacing it")
         for key, value in change.artifacts.items():
             if key not in ARTIFACT_KEYS:
                 raise StateOperationError(f"unknown artifact key: {key}")
@@ -435,6 +500,8 @@ class StateStore:
                 raise StateOperationError(f"unknown dependency key: {key}")
             if value not in DEPENDENCY_STATUSES:
                 raise StateOperationError(f"invalid dependency status for {key}: {value}")
+            if data["dependencies"][key] == "missing" and value == "not_checked":
+                raise StateOperationError(f"confirm that the missing {key} adapter is available")
             data["dependencies"][key] = value
         for key, value in change.gate_statuses.items():
             if key not in GATE_KEYS or value not in GATE_STATUSES:
@@ -452,7 +519,9 @@ class StateStore:
             body = replace_section(body, "## Next Action", change.next_action)
         return data, body
 
-    def _commit(self, data: dict[str, Any], body: str) -> ValidationReport:
+    def _commit(
+        self, data: dict[str, Any], body: str, *, expected: str | None
+    ) -> ValidationReport:
         text = render_state(data, body)
         report = _inspect_text(text, self.repo_root)
         if not report.valid:
@@ -460,19 +529,28 @@ class StateStore:
                 "candidate state is invalid; the last valid state was left unchanged",
                 report.errors,
             )
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(
-            prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
-        )
-        temp_path = Path(temp_name)
+        # The exclusive candidate also serializes cooperating writers. A crashed
+        # writer leaves a visible pending file for inspection, never a partial state.
+        pending = self.path.with_name(f".{self.path.name}.pending")
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(text)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise StateOperationError(f"another update is pending at {pending}") from exc
+        except OSError as exc:
+            raise StateOperationError(f"cannot prepare state update: {exc}") from exc
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(text.encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temp_path, self.path)
-        except Exception:
-            temp_path.unlink(missing_ok=True)
+            if self._disk_revision() != expected:
+                raise StateOperationError("state changed during update, reload before retrying")
+            os.replace(pending, self.path)
+        except BaseException as exc:
+            pending.unlink(missing_ok=True)
+            if isinstance(exc, OSError):
+                raise StateOperationError(f"cannot commit state update: {exc}") from exc
             raise
         return report
 

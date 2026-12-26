@@ -191,6 +191,8 @@ $project-preflight
 
 `PreflightSession.apply(StageOutcome)` 是主要生命周期 Interface：调用方只提交证据和领域 artifact 更新，不再提供目标 Stage 或 Gate；Module 会同时返回已验证状态和下一条 directive。`_contract.py` 继续作为有限生命周期事实的 canonical source，规范文档中的标记区块由它精确投影，并由 CI 检查。可选的远程证据检查共用 Safe Remote Fetch Module：固定公网地址、逐跳复检重定向、限制响应，并在跨域时移除凭据。链接可访问不等于证据足以通过 Gate。
 
+使用仓库源码时，把上次 JSON 返回的 `state.revision` 传给 `apply --if-revision <revision>`。遇到版本冲突应重新读取状态。空会话补录想法后会自动进入 Discovery。替换已经通过审核的材料前，须显式撤回对应的审核结论。[会话约定](skills/project-preflight/references/session-contract.md)说明了如何修复丢失的文件和处理中断的写入。
+
 四个内部 Skill 使用命名空间，避免与单独安装的 Skill 冲突。参见 [ADR 0003](docs/decisions/0003-single-entry-automatic-orchestration-plugin.md)、[第三方声明](THIRD_PARTY_NOTICES.md)和[上游审查策略](docs/upstream-adapter-policy.md)。
 
 ## 验证证据

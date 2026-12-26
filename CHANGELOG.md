@@ -4,6 +4,12 @@ All notable changes to Project Preflight are documented here. Versions follow Se
 
 ## [Unreleased]
 
+### Fixed
+
+- Resume idea capture in empty sessions and require missing stage adapters to be restored before advancing.
+- Protect approved evidence, allow targeted repairs of missing files during invalidation, and reject ambiguous state documents.
+- Return a state revision for conditional updates. Refuse competing or stale writes and preserve the last complete state during I/O failures.
+
 ### Changed
 
 - Reordered both public READMEs around the workflow and added a source-linked `feedback-compass` run showing the actual path to `READY_FOR_IMPLEMENTATION`.

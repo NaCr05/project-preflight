@@ -159,7 +159,7 @@ class RemoteUrlAdapter(ArtifactAdapter):
         self._fetcher = fetcher or SafeRemoteFetcher()
 
     def matches(self, pointer: str) -> bool:
-        return pointer.startswith(("http://", "https://"))
+        return pointer.casefold().startswith(("http://", "https://"))
 
     def check(
         self,
@@ -209,6 +209,9 @@ class LocalPathAdapter(ArtifactAdapter):
     ) -> EvidenceFindings:
         findings = EvidenceFindings()
         path_text, separator, anchor = pointer.partition("#")
+        if separator and not anchor:
+            findings.errors.append(f"artifact {key}: missing local anchor after #")
+            return findings
         if not path_text:
             findings.errors.append(f"artifact {key}: local pointer has no path before its anchor")
             return findings
@@ -218,7 +221,11 @@ class LocalPathAdapter(ArtifactAdapter):
             )
             return findings
         root = repo_root.resolve()
-        candidate = (root / path_text).resolve()
+        try:
+            candidate = (root / path_text).resolve()
+        except (RuntimeError, ValueError, OSError) as exc:
+            findings.errors.append(f"artifact {key} has an invalid local target: {exc}")
+            return findings
         if candidate != root and root not in candidate.parents:
             findings.errors.append(f"artifact {key}: artifact pointer escapes the repository root")
             return findings
@@ -268,6 +275,11 @@ class ArtifactEvidenceChecker:
         repo_root: Path,
         check_remote: bool = False,
     ) -> EvidenceFindings:
+        if pointer.casefold().startswith(("http:", "https:")):
+            try:
+                SafeRemoteFetcher.parse_url(pointer)
+            except RemoteFetchError as exc:
+                return EvidenceFindings(errors=[f"artifact {key} has an invalid pointer: {exc}"])
         for adapter in self._adapters:
             if adapter.matches(pointer):
                 return adapter.check(key, pointer, body, repo_root, check_remote)

@@ -27,6 +27,8 @@ Use `scripts/preflight_state.py` for every state mutation; never hand-edit YAML 
 - `init --json` captures the rough idea and returns the first directive.
 - `current --json` validates existing state and returns exactly one directive.
 - `apply --json` submits one `StageOutcome`; the session derives Gate status, advance or regression, atomic persistence, and the next directive.
+- Pass `--if-revision` with the last returned `state.revision` on each apply. On conflict, reload and reassess the evidence before retrying.
+- For `CAPTURE_IDEA`, submit `recorded` with `--idea` once the user provides the idea. Invalidate approved evidence explicitly before replacing it.
 - `recover` atomically restores an explicitly supplied valid state.
 
 Do not choose a target Stage or Gate in new orchestration code. The `record`, `advance`, `regress`, and `directive` commands remain only as v0.3 compatibility interfaces. Candidate state is validated before atomic replacement. A failed operation leaves the last valid state unchanged.
