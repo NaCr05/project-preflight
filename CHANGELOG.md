@@ -6,6 +6,7 @@ All notable changes to Project Preflight are documented here. Versions follow Se
 
 ### Fixed
 
+- Keep CLI JSON readable by UTF-8 clients when Windows pipes use a legacy code page, including Chinese directives and project text.
 - Resume idea capture in empty sessions and require missing stage adapters to be restored before advancing.
 - Protect approved evidence, allow targeted repairs of missing files during invalidation, and reject ambiguous state documents.
 - Return a state revision for conditional updates. Refuse competing or stale writes and preserve the last complete state during I/O failures.

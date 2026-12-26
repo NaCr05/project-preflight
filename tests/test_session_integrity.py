@@ -1,6 +1,7 @@
 """Session-level regressions for resumed workflows, evidence and simultaneous edits."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -180,7 +181,6 @@ class SessionIntegrityTests(unittest.TestCase):
     def test_concurrent_edit_is_detected_during_commit(self):
         self.session.start("demo", "Original")
         newer = self.path.read_text().replace("Original\n", "Newest\n")
-        import os
         sync = os.fsync
 
         def write_concurrently(fd):
@@ -204,6 +204,23 @@ class SessionIntegrityTests(unittest.TestCase):
         ))
         with self.assertRaises(StateOperationError):
             store.record(StateChange(original_idea="Replaced"))
+
+    def test_cli_json_round_trips_chinese_on_windows_code_page(self):
+        cli = [sys.executable, str(SCRIPTS / "preflight_state.py"), "--state-file", str(self.path)]
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+
+        def run(*args):
+            raw = subprocess.check_output(cli + [*args, "--locale", "zh-CN", "--json"], env=env)
+            return json.loads(raw.decode("utf-8"))
+
+        started = run("init", "--project", "demo", "--idea", "整理航运记录")
+        self.assertEqual(self.session.current(locale="zh-CN").to_dict(), started)
+        self.assertEqual(started, run("current"))
+        self.assertEqual(started["directive"], run("directive"))
+        updated = run("apply", "--reason", "Update", "--verdict", "recorded",
+                      "--if-revision", started["state"]["revision"], "--blockers", "等待确认")
+        self.assertNotEqual(started["state"]["revision"], updated["state"]["revision"])
+        self.assertEqual(self.session.current(locale="zh-CN").to_dict(), updated)
 
     def test_cli_returns_revision_and_rejects_duplicate_keys(self):
         self.session.start("demo", "Original")

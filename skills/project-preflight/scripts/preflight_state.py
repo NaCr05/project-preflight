@@ -106,9 +106,16 @@ def _print_report(report) -> None:
     print(f"VALID: {report.data['current_stage']}")
 
 
+def _print_json(payload: dict[str, Any]) -> None:
+    # Windows pipes can use a legacy code page. Escape Unicode there so JSON
+    # remains valid UTF-8 without changing the encoding of the host stream.
+    escape = getattr(sys.stdout, "encoding", None) != "utf-8"
+    print(json.dumps(payload, ensure_ascii=escape, indent=2))
+
+
 def _print_session(result, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        _print_json(result.to_dict())
         return
     _print_report(result.state)
     print(result.directive.announcement)
@@ -217,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "directive":
             directive = store.directive(locale=args.locale)
             if args.json:
-                print(json.dumps(directive.to_dict(), ensure_ascii=False, indent=2))
+                _print_json(directive.to_dict())
             else:
                 print(directive.announcement)
                 print(directive.instruction)
